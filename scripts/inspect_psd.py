@@ -12,6 +12,10 @@ import os
 from pathlib import Path
 import sys
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+from read_skill import require_read
+
 
 PREVIEW_NOTE = (
     "PSD cached merged image only; it may be stale and is not a recomposition "
@@ -162,6 +166,34 @@ def inspect(source, want_preview, dependency_path):
     return (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), preview_bytes
 
 
+def remove_created_file(path, created):
+    # A different writer may have replaced the file since we closed it.
+    try:
+        if os.path.samestat(created, path.lstat()):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def write_outputs(outputs, report, preview):
+    data = {"output": report, "preview": preview}
+    with ExitStack() as rollback:
+        # Reserve both names exclusively. Close all handles before cleanup on Windows.
+        with ExitStack() as files:
+            handles = {}
+            for key, path in outputs.items():
+                handle = files.enter_context(path.open("xb"))
+                rollback.callback(remove_created_file, path, os.fstat(handle.fileno()))
+                handles[key] = handle
+            for key, handle in handles.items():
+                if handle.write(data[key]) != len(data[key]):
+                    raise OSError(f"incomplete write: {outputs[key]}")
+        if "output" not in outputs:
+            sys.stdout.write(report.decode("utf-8"))
+            sys.stdout.flush()
+        rollback.pop_all()
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -171,20 +203,14 @@ def main():
     parser.add_argument("--output", help="new JSON file; default: UTF-8 stdout")
     parser.add_argument("--preview", help="new PNG of the cached merged image; never recomposites")
     parser.add_argument("--psd-tools-path", help="directory containing the psd_tools package")
+    parser.add_argument("--read-proof", help="READ_PROOF from read_skill.py --verify")
+    parser.add_argument("--task", help="same optional task ID used with read_skill.py")
     args = parser.parse_args()
     try:
+        require_read(args.read_proof, task=args.task)
         source, outputs = validate_paths(args)
         report, preview = inspect(source, "preview" in outputs, args.psd_tools_path)
-        # Validate and encode everything before exclusively creating any artifact.
-        # 'xb' also rejects files created after validation; existing files are never replaced.
-        with ExitStack() as stack:
-            handles = {key: stack.enter_context(path.open("xb")) for key, path in outputs.items()}
-            if "output" in handles:
-                handles["output"].write(report)
-            if "preview" in handles:
-                handles["preview"].write(preview)
-        if "output" not in outputs:
-            sys.stdout.write(report.decode("utf-8"))
+        write_outputs(outputs, report, preview)
         return 0
     except Exception as exc:
         print(f"inspect_psd: {type(exc).__name__}: {exc}", file=sys.stderr)

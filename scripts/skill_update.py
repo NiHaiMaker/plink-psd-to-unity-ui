@@ -2,6 +2,7 @@
 """Check and update a portable skill installation without requiring local .git."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,13 @@ import subprocess
 import sys
 import tempfile
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+from read_skill import require_read
+
 REPOSITORY = "https://github.com/NiHaiMaker/plink-psd-to-unity-ui.git"
 VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
-IGNORED_LOCAL_NAMES = {".git", "__pycache__"}
 
 
 class StopUpdate(Exception):
@@ -115,78 +119,111 @@ def files_under(root):
     result = set()
     for path in root.rglob("*"):
         relative = path.relative_to(root)
-        if relative.parts and relative.parts[0] in IGNORED_LOCAL_NAMES:
+        if relative.parts[0] == ".git":
+            continue
+        if "__pycache__" in relative.parts[:-1] and relative.suffix == ".pyc":
             continue
         if path.is_file():
             result.add(relative.as_posix())
     return result
 
 
-def ensure_matches_baseline(skill_dir, repository, timeout, version):
+def release_commit(repository, timeout, version, reason):
     tag = f"refs/tags/v{version}^{{commit}}"
-    if run_git(repository, timeout, "rev-parse", "--verify", tag,
-               allow_failure=True).returncode:
-        raise StopUpdate("blocked", "current_version_tag_unavailable")
-    checkout(repository, timeout, tag)
-    baseline_files = files_under(repository)
-    local_files = files_under(skill_dir)
-    if baseline_files != local_files:
-        raise StopUpdate("blocked", "local_files_changed")
-    for relative in sorted(baseline_files):
-        if (repository / relative).read_bytes() != (skill_dir / relative).read_bytes():
-            raise StopUpdate("blocked", "local_files_changed")
+    ref = run_git(repository, timeout, "rev-parse", "--verify", tag, allow_failure=True)
+    if ref.returncode:
+        raise StopUpdate("blocked", reason)
+    return ref.stdout.decode("ascii").strip()
 
 
-def install_revision(skill_dir, repository, timeout, target):
-    checkout(repository, timeout, target)
-    staging = Path(tempfile.mkdtemp(prefix=f".{skill_dir.name}-new-", dir=skill_dir.parent))
-    backup = skill_dir.parent / f".{skill_dir.name}-previous"
+def verify_files(directory, repository, reason, *, allow_legacy_license_eol=False):
+    expected = files_under(repository)
+    if (directory / ".git").exists() or files_under(directory) != expected:
+        raise StopUpdate("blocked", reason)
+    for relative in sorted(expected):
+        original = (repository / relative).read_bytes()
+        actual = (directory / relative).read_bytes()
+        # A 2.x checkout can retain CRLF for the unchanged LICENSE during upgrade.
+        if allow_legacy_license_eol and relative == "LICENSE":
+            original = original.replace(b"\r\n", b"\n")
+            actual = actual.replace(b"\r\n", b"\n")
+        if original != actual:
+            raise StopUpdate("blocked", reason)
+
+
+def ensure_matches_baseline(skill_dir, repository, timeout, version):
+    baseline = release_commit(repository, timeout, version, "current_version_tag_unavailable")
+    checkout(repository, timeout, baseline)
+    verify_files(skill_dir, repository, "local_files_changed", allow_legacy_license_eol=True)
+
+
+def cleanup_directory(directory, result):
     try:
-        for source in repository.iterdir():
-            if source.name == ".git":
-                continue
-            destination = staging / source.name
-            if source.is_dir():
-                shutil.copytree(source, destination)
-            else:
-                shutil.copy2(source, destination)
-        if backup.exists():
-            raise StopUpdate("blocked", "previous_backup_exists")
+        shutil.rmtree(directory)
+    except OSError:
+        result.setdefault("cleanup_pending", []).append(str(directory))
+
+
+@contextmanager
+def remote_workspace(result):
+    directory = Path(tempfile.mkdtemp(prefix="plink-psd-to-unity-ui-update-"))
+    try:
+        yield directory
+    finally:
+        cleanup_directory(directory, result)
+
+
+def install_revision(skill_dir, repository, timeout, target, version, result):
+    checkout(repository, timeout, target)
+    work = Path(tempfile.mkdtemp(prefix=f".{skill_dir.name}-update-", dir=skill_dir.parent))
+    staging, backup = work / "new", work / "previous"
+    keep_backup = False
+    try:
+        shutil.copytree(repository, staging, ignore=shutil.ignore_patterns(".git"))
+        verify_files(staging, repository, "staging_incomplete")
+        if read_version_file(staging / "VERSION", "staging_version_invalid") != version:
+            raise StopUpdate("blocked", "staging_version_mismatch")
         skill_dir.rename(backup)
+        keep_backup = True
+        switched = False
         try:
             staging.rename(skill_dir)
-        except OSError:
-            backup.rename(skill_dir)
+            switched = True
+            verify_files(skill_dir, repository, "installed_files_mismatch")
+        except (OSError, StopUpdate, KeyboardInterrupt):
+            try:
+                if switched:
+                    skill_dir.rename(staging)
+                backup.rename(skill_dir)
+                keep_backup = False
+            except OSError:
+                result.update(current_version=None, recovery_path=str(backup))
+                raise StopUpdate("blocked", "restore_failed_backup_preserved") from None
             raise
-        shutil.rmtree(backup)
+        result.update(status="updated", reason="confirmed_target_installed",
+                      current_version=version)
+        keep_backup = False
     finally:
-        if staging.exists():
-            shutil.rmtree(staging)
+        if not keep_backup:
+            cleanup_directory(work, result)
 
 
 def inspect_remote(skill_dir, timeout, result, action, target=None):
     current_version = read_version_file(skill_dir / "VERSION", "local_version_invalid")
     result["current_version"] = current_version
-    with tempfile.TemporaryDirectory(prefix="plink-psd-to-unity-ui-update-") as temp:
-        repository, remote_head = clone_remote(Path(temp), timeout)
-        remote_version = version_at(repository, timeout, remote_head)
-        result.update(
-            remote_version=remote_version,
-            target_commit=remote_head,
-            release_notes=release_notes_at(
-                repository, timeout, remote_head, remote_version
-            ),
-        )
+    with remote_workspace(result) as temp:
+        repository, remote_head = clone_remote(temp, timeout)
         current = version_numbers(current_version)
-        latest = version_numbers(remote_version)
         if action == "check":
+            remote_version = version_at(repository, timeout, remote_head)
+            result["remote_version"] = remote_version
+            latest = version_numbers(remote_version)
             if latest < current:
                 raise StopUpdate("local_ahead", "remote_version_older")
             if latest == current:
                 raise StopUpdate("current", "already_current")
-            result.update(status="update_available", reason="newer_version_available")
-            return
-        if not target or not COMMIT_PATTERN.fullmatch(target):
+            target = release_commit(repository, timeout, remote_version, "target_tag_unavailable")
+        elif not target or not COMMIT_PATTERN.fullmatch(target):
             raise StopUpdate("blocked", "full_target_commit_required")
         target_type = run_git(repository, timeout, "cat-file", "-t", target,
                               allow_failure=True)
@@ -196,16 +233,20 @@ def inspect_remote(skill_dir, timeout, result, action, target=None):
                    remote_head, allow_failure=True).returncode:
             raise StopUpdate("blocked", "target_not_on_remote_main")
         target_version = version_at(repository, timeout, target)
-        result.update(remote_version=target_version, target_commit=target)
+        if action == "check":
+            if target_version != remote_version:
+                raise StopUpdate("blocked", "target_tag_version_mismatch")
+        elif release_commit(repository, timeout, target_version, "target_tag_unavailable") != target:
+            raise StopUpdate("blocked", "target_tag_commit_mismatch")
+        result.update(remote_version=target_version, target_commit=target,
+                      release_notes=release_notes_at(repository, timeout, target, target_version))
         if version_numbers(target_version) <= current:
             raise StopUpdate("blocked", "target_version_not_newer")
+        if action == "check":
+            result.update(status="update_available", reason="newer_version_available")
+            return
         ensure_matches_baseline(skill_dir, repository, timeout, current_version)
-        install_revision(skill_dir, repository, timeout, target)
-        installed = read_version_file(skill_dir / "VERSION", "installed_version_invalid")
-        if installed != target_version or (skill_dir / ".git").exists():
-            raise StopUpdate("blocked", "update_incomplete_inspect_local_state")
-        result.update(status="updated", reason="confirmed_target_installed",
-                      current_version=installed)
+        install_revision(skill_dir, repository, timeout, target, target_version, result)
 
 
 def main():
@@ -216,6 +257,8 @@ def main():
         subparser.add_argument("--skill-dir", type=Path,
                                default=Path(__file__).resolve().parents[1])
         subparser.add_argument("--timeout", type=int, default=25)
+        subparser.add_argument("--read-proof", help="READ_PROOF from read_skill.py --verify")
+        subparser.add_argument("--task", help="same optional task ID used with read_skill.py")
         if command == "update":
             subparser.add_argument("--target-commit", required=True)
     args = parser.parse_args()
@@ -229,6 +272,11 @@ def main():
         skill_dir = args.skill_dir.expanduser().resolve()
         if not skill_dir.is_dir():
             raise StopUpdate("blocked", "skill_directory_missing")
+        try:
+            require_read(args.read_proof, skill_dir, args.task)
+        except (OSError, ValueError) as error:
+            result["detail"] = str(error)
+            raise StopUpdate("blocked", "skill_read_required") from error
         inspect_remote(skill_dir, args.timeout, result, args.command,
                        getattr(args, "target_commit", None))
     except StopUpdate as exc:
